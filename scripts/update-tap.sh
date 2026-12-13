@@ -18,6 +18,12 @@ sum() {
     awk -v f="${f}" '$2 == f { print $1 }' dist/checksums.txt | grep -E '^[0-9a-f]{64}$' ||
         { echo "no checksum for ${f} in dist/checksums.txt" >&2; exit 1; }
 }
+# The release must carry both archives and checksums.txt: install.sh and the self-updater
+# refuse a release without checksums.txt (v0.1.27 went out without it and nobody could install).
+assets="$(gh release view "v${VERSION}" --json assets -q '.assets[].name')"
+for a in "colima-dashboard_${VERSION}_darwin_arm64.tar.gz" "colima-dashboard_${VERSION}_darwin_amd64.tar.gz" checksums.txt; do
+    grep -qxF "${a}" <<<"${assets}" || { echo "release v${VERSION} is missing ${a}: gh release upload v${VERSION} dist/${a}" >&2; exit 1; }
+done
 ARM="$(sum arm64)"
 AMD="$(sum amd64)"
 URL="https://github.com/andrewbakercloudscale/colima-dashboard/releases/download/v${VERSION}"
