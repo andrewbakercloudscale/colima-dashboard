@@ -84,6 +84,9 @@ func (r *Runner) loop(ctx context.Context) {
 		case <-time.After(time.Duration(crashes) * 2 * time.Second):
 		}
 	}
+	if ctx.Err() == nil {
+		r.logf("menu bar icon: giving up after 5 crashes in a row; restart the dashboard to try again")
+	}
 }
 
 // killStale stops a helper left by an earlier dashboard process (one replaced by an update or a

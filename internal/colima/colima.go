@@ -593,7 +593,19 @@ func (c *Client) SSHCommand(ctx context.Context, profile string, args ...string)
 	if !ValidProfile(profile) {
 		return nil, fmt.Errorf("invalid profile name %q", profile)
 	}
-	return exec.CommandContext(ctx, c.Bin, append([]string{"ssh", "-p", profile, "--"}, args...)...), nil
+	cmd := exec.CommandContext(ctx, c.Bin, append([]string{"ssh", "-p", profile, "--"}, args...)...)
+	KillGroupOnCancel(cmd)
+	return cmd, nil
+}
+
+// KillGroupOnCancel makes cmd, built with exec.CommandContext, start in its own process group
+// and kill the whole group when its context ends. colima ssh runs limactl and ssh as children,
+// and killing colima alone leaves them running, holding cmd's pipes open. WaitDelay bounds Wait
+// if something outside the group still holds them. Call it before Start.
+func KillGroupOnCancel(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
 }
 
 func (c *Client) claim(profile, op string) error {

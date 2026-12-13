@@ -510,10 +510,13 @@ function setTimer(fn, ms, owner) {
   if (owner && owner !== state.view) return;
   clearInterval(state.timer);
   // A timed refresh redraws charts that are already on screen: keep them still.
-  state.timer = setInterval(() => {
-    if (document.hidden || !$("#modal").hidden) return;
+  // One refresh at a time: when the engine is slow, ticks are skipped rather than piled up.
+  let busy = false;
+  state.timer = setInterval(async () => {
+    if (busy || document.hidden || !$("#modal").hidden) return;
     if ($("#main").querySelector("svg.chart, svg.ring, svg.donut, svg.spark, .hbars")) Charts.quiet();
-    fn();
+    busy = true;
+    try { await fn(); } catch { /* the page shows its own errors */ } finally { busy = false; }
   }, ms);
 }
 
@@ -1152,6 +1155,7 @@ function liveStats(id, first) {
   };
   const tick = async () => {
     if (stopped) return;
+    if (document.hidden) { timer = setTimeout(tick, 2000); return; } // nobody is looking
     try {
       const st = await api("GET", `${P()}/containers/${encodeURIComponent(id)}/stats`);
       const now = performance.now();

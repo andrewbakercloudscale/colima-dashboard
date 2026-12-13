@@ -50,6 +50,7 @@ type Recorder struct {
 	buildsAt map[string]time.Time
 	seenRefs map[string]map[string]bool
 	buildErr map[string]string
+	polling  map[string]bool // PollBuilds in flight per profile: it writes seenRefs unlocked
 	began    time.Time
 }
 
@@ -388,7 +389,7 @@ func (h *hostCPU) sample() (cpu float64, mem uint64, ok bool) {
 		if b, err := os.ReadFile(filepath.Join(h.dir, "ha.pid")); err == nil {
 			h.pids = append(h.pids, strings.TrimSpace(string(b)))
 		}
-		if out, err := exec.Command("pgrep", "-f", "com.apple.Virtualization.VirtualMachine").Output(); err == nil {
+		if out, err := hostOutput("pgrep", "-f", "com.apple.Virtualization.VirtualMachine"); err == nil {
 			h.pids = append(h.pids, strings.Fields(string(out))...)
 		}
 	}
@@ -396,7 +397,7 @@ func (h *hostCPU) sample() (cpu float64, mem uint64, ok bool) {
 	if len(pids) == 0 {
 		return 0, 0, false
 	}
-	out, err := exec.Command("ps", "-o", "time=", "-p", strings.Join(pids, ",")).Output()
+	out, err := hostOutput("ps", "-o", "time=", "-p", strings.Join(pids, ","))
 	if err != nil {
 		h.pids = nil
 		return 0, 0, false
@@ -415,15 +416,33 @@ func (h *hostCPU) sample() (cpu float64, mem uint64, ok bool) {
 	for _, p := range pids {
 		args = append(args, "-p", p)
 	}
-	if fp, err := exec.Command("footprint", args...).Output(); err == nil {
-		for _, line := range strings.Split(string(fp), "\n") {
-			if i := strings.Index(line, "phys_footprint:"); i >= 0 {
-				v, _ := strconv.ParseUint(strings.Fields(line[i+len("phys_footprint:"):])[0], 10, 64)
-				mem += v
+	if fp, err := hostOutput("footprint", args...); err == nil {
+		mem = sumFootprint(fp)
+	}
+	return cpu, mem, !first
+}
+
+// hostOutput runs a short host command, killed after 10 seconds so a hung ps or footprint
+// cannot stall the recorder.
+func hostOutput(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).Output()
+}
+
+// sumFootprint adds up every phys_footprint figure in footprint's output. A line with no number
+// after the label counts as nothing rather than panicking the recorder.
+func sumFootprint(out []byte) uint64 {
+	var sum uint64
+	for _, line := range strings.Split(string(out), "\n") {
+		if i := strings.Index(line, "phys_footprint:"); i >= 0 {
+			if f := strings.Fields(line[i+len("phys_footprint:"):]); len(f) > 0 {
+				v, _ := strconv.ParseUint(f[0], 10, 64)
+				sum += v
 			}
 		}
 	}
-	return cpu, mem, !first
+	return sum
 }
 
 // cpuTime reads ps TIME: [[dd-]hh:]mm:ss.cc
@@ -460,13 +479,24 @@ func (r *Recorder) PollBuilds(ctx context.Context, profile string) {
 	if r.buildsAt == nil {
 		r.buildsAt, r.seenRefs, r.buildErr = map[string]time.Time{}, map[string]map[string]bool{}, map[string]string{}
 	}
-	if time.Since(r.buildsAt[profile]) < 10*time.Second {
+	// The background watcher and the page can both poll. A second caller while one is running
+	// returns at once and the page reads what is stored, as it does inside the 10 second window.
+	if time.Since(r.buildsAt[profile]) < 10*time.Second || r.polling[profile] {
 		r.mu.Unlock()
 		return
 	}
+	if r.polling == nil {
+		r.polling = map[string]bool{}
+	}
+	r.polling[profile] = true
 	r.buildsAt[profile] = time.Now()
 	seen := r.seenRefs[profile]
 	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.polling, profile)
+		r.mu.Unlock()
+	}()
 	if seen == nil {
 		seen = map[string]bool{}
 		for _, b := range r.Store.Builds(profile, time.Time{}) {

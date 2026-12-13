@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -26,6 +27,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/andrewbakercloudscale/colima-dashboard/internal/fsutil"
 )
 
 // Repo is where Colima Dashboard is released.
@@ -110,7 +113,9 @@ func (u *Updater) Load() {
 	defer u.mu.Unlock()
 	u.settings = Settings{Auto: true}
 	if b, err := os.ReadFile(u.SettingsPath); err == nil {
-		_ = json.Unmarshal(b, &u.settings)
+		if err := json.Unmarshal(b, &u.settings); err != nil {
+			log.Printf("update settings %s are unreadable, using the defaults: %v", u.SettingsPath, err)
+		}
 	}
 	if u.HTTP == nil {
 		u.HTTP = &http.Client{Timeout: 60 * time.Second}
@@ -129,10 +134,7 @@ func (u *Updater) SetAuto(on bool) error {
 	u.settings.Auto = on
 	b, _ := json.MarshalIndent(u.settings, "", "  ")
 	u.mu.Unlock()
-	if err := os.MkdirAll(filepath.Dir(u.SettingsPath), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(u.SettingsPath, append(b, '\n'), 0o600)
+	return fsutil.WriteFileAtomic(u.SettingsPath, append(b, '\n'), 0o600)
 }
 
 // Snapshot returns the cached state without asking GitHub.
@@ -159,8 +161,11 @@ func (u *Updater) Run(ctx context.Context) {
 		u.mu.Lock()
 		auto := u.settings.Auto
 		u.mu.Unlock()
-		if st := u.Check(ctx, false); auto && st.Dashboard.Newer && st.Dashboard.CanUpdate && st.Dashboard.Phase == "" {
-			_ = u.Install(ctx)
+		// A failed install is tried again at the next check, not left failed until a restart.
+		if st := u.Check(ctx, false); auto && st.Dashboard.Newer && st.Dashboard.CanUpdate && (st.Dashboard.Phase == "" || st.Dashboard.Phase == "failed") {
+			if err := u.Install(ctx); err != nil {
+				log.Printf("automatic update to %s failed: %v", st.Dashboard.Latest.Version, err)
+			}
 		}
 		select {
 		case <-ctx.Done():

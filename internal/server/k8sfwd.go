@@ -78,12 +78,26 @@ func (f *forward) view() Forward {
 	return v
 }
 
+// alive says whether kubectl is still running, without the port check view makes.
+func (f *forward) alive() bool {
+	select {
+	case <-f.done:
+		return false
+	default:
+		return true
+	}
+}
+
 func (f *forward) stop() {
 	_ = f.stdin.Close()
 	select {
 	case <-f.done:
 	case <-time.After(3 * time.Second):
-		if f.cmd.Process != nil {
+		switch {
+		case f.cmd.Process == nil:
+		case f.cmd.Cancel != nil:
+			_ = f.cmd.Cancel() // kills the process group, so limactl and ssh go with colima
+		default:
 			_ = f.cmd.Process.Kill()
 		}
 	}
@@ -92,6 +106,33 @@ func (f *forward) stop() {
 type forwards struct {
 	mu sync.Mutex
 	m  map[string]*forward
+}
+
+// live counts running forwards and finds a running one already on localhost:local. A forward
+// whose kubectl died holds no slot (the list still shows it, with why it stopped); once stopped
+// ones would fill the store they are forgotten, so it stays bounded.
+func (st *forwards) live(local int) (n int, clash *forward) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	dead := 0
+	for _, f := range st.m {
+		if !f.alive() {
+			dead++
+			continue
+		}
+		if f.Local == local {
+			clash = f
+		}
+		n++
+	}
+	if n+dead >= maxForwards {
+		for id, f := range st.m {
+			if !f.alive() {
+				delete(st.m, id)
+			}
+		}
+	}
+	return n, clash
 }
 
 func (s *Server) fwdStore() *forwards {
@@ -169,17 +210,11 @@ func (s *Server) apiK8sForwardStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := s.fwdStore()
-	st.mu.Lock()
-	n := 0
-	for _, f := range st.m {
-		if f.Local == req.Local && f.view().Running {
-			st.mu.Unlock()
-			writeError(w, http.StatusConflict, fmt.Errorf("localhost:%d is already forwarded to %s/%s", req.Local, f.Namespace, f.Name))
-			return
-		}
-		n++
+	n, clash := st.live(req.Local)
+	if clash != nil {
+		writeError(w, http.StatusConflict, fmt.Errorf("localhost:%d is already forwarded to %s/%s", req.Local, clash.Namespace, clash.Name))
+		return
 	}
-	st.mu.Unlock()
 	if n >= maxForwards {
 		writeError(w, http.StatusTooManyRequests, fmt.Errorf("%d forwards are open; stop one first", n))
 		return

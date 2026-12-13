@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/andrewbakercloudscale/colima-dashboard/internal/docker"
+	"github.com/andrewbakercloudscale/colima-dashboard/internal/fsutil"
 )
 
 // Docker does not record when an image was last used, so it is worked out from the containers
@@ -137,8 +138,8 @@ func (s *Server) fillLastUsed(ctx context.Context, p string, dc *docker.Client, 
 	}
 	lastUsed.Unlock()
 	if f := s.lastUsedFile(p); out != nil && f != "" {
-		if os.MkdirAll(filepath.Dir(f), 0o700) == nil {
-			_ = os.WriteFile(f, out, 0o600)
+		if err := fsutil.WriteFileAtomic(f, out, 0o600); err != nil {
+			s.opt.Logger.Printf("saving last used times: %v", err)
 		}
 	}
 }

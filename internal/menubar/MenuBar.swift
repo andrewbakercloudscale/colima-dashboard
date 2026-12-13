@@ -19,6 +19,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var state: State?
     var failures = 0
+    var parentWatch: DispatchSourceProcess?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item.button?.image = NSImage(systemSymbolName: "shippingbox", accessibilityDescription: "Colima Dashboard")
@@ -27,13 +28,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         item.menu = menu
         refresh()
-        Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refresh() }
+        let poll = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refresh() }
+        poll.tolerance = 5 // lets macOS batch the wakeup with others
         // The dashboard that started this icon is gone (killed, rebuilt, updated): so is the icon.
         // A replacement dashboard on the same port would otherwise keep an orphan alive forever.
+        // The kernel says when the parent exits, so nothing wakes the Mac to ask.
         let parent = getppid()
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
-            if getppid() != parent { NSApp.terminate(nil) }
-        }
+        let watch = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .main)
+        watch.setEventHandler { NSApp.terminate(nil) }
+        watch.resume()
+        parentWatch = watch
+        if getppid() != parent || kill(parent, 0) != 0 { NSApp.terminate(nil) } // gone before the watch began
     }
 
     func request(_ method: String, _ path: String, _ done: ((Data?) -> Void)? = nil) {

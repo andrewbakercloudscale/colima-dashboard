@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // JobInfo is what the page sees of a job.
@@ -24,12 +25,18 @@ type Job struct {
 	JobInfo
 
 	mu      sync.Mutex
-	lines   []string
+	lines   []string // the newest lines; lines[0] is line number dropped
+	dropped int      // lines trimmed from the front, so offsets stay valid after trimming
 	partial []byte
 	notify  chan struct{} // closed and replaced on every change
 }
 
-const maxJobLines = 5000
+const (
+	maxJobLines   = 5000
+	maxJobLine    = 8 << 10  // longer lines are cut, with a marker
+	maxJobPartial = 64 << 10 // output with no newline is flushed as a line past this
+	trimmedNote   = "[earlier output trimmed]"
+)
 
 // Write makes a Job an io.Writer: complete lines are appended, a trailing partial line is held.
 func (j *Job) Write(p []byte) (int, error) {
@@ -45,7 +52,14 @@ func (j *Job) Write(p []byte) (int, error) {
 			start = i + 1
 		}
 	}
-	j.partial = append([]byte(nil), buf[start:]...)
+	if rest := buf[start:]; len(rest) > maxJobPartial {
+		// Output with no line breaks (a progress bar, a binary) would otherwise grow without
+		// limit and be copied on every write.
+		j.appendLocked(string(rest))
+		j.partial = nil
+	} else {
+		j.partial = append([]byte(nil), rest...)
+	}
 	j.signalLocked()
 	return len(p), nil
 }
@@ -59,9 +73,19 @@ func (j *Job) Line(s string) {
 }
 
 func (j *Job) appendLocked(s string) {
+	if len(s) > maxJobLine {
+		cut := maxJobLine
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut] + "…"
+	}
 	j.lines = append(j.lines, s)
 	if len(j.lines) > maxJobLines {
-		j.lines = append([]string{"[earlier output trimmed]"}, j.lines[len(j.lines)-maxJobLines+1:]...)
+		// Drop a tenth at a time so trimming is not a full copy on every line.
+		n := len(j.lines) - maxJobLines + maxJobLines/10
+		j.lines = append([]string(nil), j.lines[n:]...)
+		j.dropped += n
 	}
 }
 
@@ -85,16 +109,23 @@ func (j *Job) finish(err error) {
 	j.mu.Unlock()
 }
 
-// Since returns lines from index from onwards, whether the job is done, and a channel that closes
-// on the next change.
+// Since returns lines from line number from onwards, the number to ask for next, whether the job
+// is done, and a channel that closes on the next change. Line numbers count every line ever
+// written, so a stream keeps getting new lines after old ones are trimmed. A reader that asks
+// for trimmed lines gets a note saying so, then everything still kept.
 func (j *Job) Since(from int) (lines []string, next int, done bool, errText string, changed <-chan struct{}) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if from < 0 || from > len(j.lines) {
-		from = len(j.lines)
+	total := j.dropped + len(j.lines)
+	if from < 0 || from > total {
+		from = total
 	}
-	lines = append([]string(nil), j.lines[from:]...)
-	return lines, len(j.lines), j.Done, j.Error, j.notify
+	if from < j.dropped {
+		lines = append([]string{trimmedNote}, j.lines...)
+	} else {
+		lines = append([]string(nil), j.lines[from-j.dropped:]...)
+	}
+	return lines, total, j.Done, j.Error, j.notify
 }
 
 func (j *Job) snapshot() JobInfo {

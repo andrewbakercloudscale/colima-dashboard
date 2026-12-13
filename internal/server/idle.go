@@ -40,6 +40,7 @@ import (
 	"github.com/andrewbakercloudscale/colima-dashboard/internal/alerts"
 	"github.com/andrewbakercloudscale/colima-dashboard/internal/colima"
 	"github.com/andrewbakercloudscale/colima-dashboard/internal/docker"
+	"github.com/andrewbakercloudscale/colima-dashboard/internal/fsutil"
 )
 
 // IdleSettings are kept in idle.json in the dashboard's folder.
@@ -57,13 +58,19 @@ const (
 	crashWindow  = 5 * time.Minute // a start this soon after a die is a restart policy, not a person
 )
 
-// idleProfile is what the watcher knows about one running profile.
-type idleProfile struct {
+// idleState is the part of idleProfile the API shows. It is only touched under idleWatch.mu;
+// the rest of idleProfile belongs to the watcher's own goroutine.
+type idleState struct {
 	LastActive time.Time `json:"lastActive"`
 	Reason     string    `json:"reason"`
 	Snooze     time.Time `json:"snoozedUntil,omitzero"`
 	Watching   bool      `json:"watching"`
 	Note       string    `json:"note,omitempty"`
+}
+
+// idleProfile is what the watcher knows about one running profile.
+type idleProfile struct {
+	idleState
 
 	since  time.Time            // events are read from here
 	cpu    map[string]uint64    // container id -> CPU nanoseconds at cpuAt
@@ -80,6 +87,7 @@ type idleWatch struct {
 	mu       sync.Mutex
 	settings IdleSettings
 	loaded   bool
+	listErr  bool // the last colima list failed (logged once)
 	profiles map[string]*idleProfile
 }
 
@@ -100,7 +108,10 @@ func (s *Server) idleSettings() IdleSettings {
 		w.settings = IdleSettings{Enabled: true, Minutes: 60}
 		if p := s.idlePath(); p != "" {
 			if b, err := os.ReadFile(p); err == nil {
-				_ = json.Unmarshal(b, &w.settings)
+				if err := json.Unmarshal(b, &w.settings); err != nil {
+					// Say so: falling back to the defaults could stop a profile the user chose to keep.
+					s.opt.Logger.Printf("idle.json is unreadable, using the defaults: %v", err)
+				}
 			}
 		}
 		w.settings = w.settings.clean()
@@ -141,12 +152,20 @@ func (s *Server) idleTick(ctx context.Context, now time.Time) {
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	list, err := s.opt.Colima.List(ctx)
+	s.idleListFailed(err)
 	if err != nil {
 		return
 	}
 	st := s.idleSettings()
-	host := hostUse(ctx)
-	conns := macConns(ctx)
+	// ps and lsof cost about half a second of CPU: only when there is something to watch.
+	var host map[string]string
+	var conns map[int]string
+	if st.Enabled && slices.ContainsFunc(list, func(p colima.Profile) bool {
+		return strings.EqualFold(p.Status, "Running") && strings.HasPrefix(p.Runtime, "docker") && !slices.Contains(st.Keep, p.Name)
+	}) {
+		host = hostUse(ctx)
+		conns = macConns(ctx)
+	}
 	busyJobs := map[string]bool{}
 	for _, j := range s.jobs.List() {
 		if !j.Done && j.Profile != "" {
@@ -164,7 +183,7 @@ func (s *Server) idleTick(ctx context.Context, now time.Time) {
 		if strings.EqualFold(p.Status, "Running") {
 			running[p.Name] = true
 			if w.profiles[p.Name] == nil {
-				w.profiles[p.Name] = &idleProfile{LastActive: now, Reason: "the VM started", since: now,
+				w.profiles[p.Name] = &idleProfile{idleState: idleState{LastActive: now, Reason: "the VM started"}, since: now,
 					pods: map[string]bool{}, died: map[string]time.Time{}, hc: map[string][]string{}}
 			}
 			ip := w.profiles[p.Name]
@@ -189,7 +208,7 @@ func (s *Server) idleTick(ctx context.Context, now time.Time) {
 		w.mu.Lock()
 		ip := w.profiles[p.Name]
 		w.mu.Unlock()
-		if !ip.Watching {
+		if !ip.Watching || !st.Enabled || slices.Contains(st.Keep, p.Name) {
 			continue
 		}
 		reason := ""
@@ -221,6 +240,21 @@ func (s *Server) idleTick(ctx context.Context, now time.Time) {
 	}
 }
 
+// idleListFailed logs when colima list starts and stops failing, not on every tick.
+func (s *Server) idleListFailed(err error) {
+	w := &s.idle
+	w.mu.Lock()
+	was := w.listErr
+	w.listErr = err != nil
+	w.mu.Unlock()
+	switch {
+	case err != nil && !was:
+		s.opt.Logger.Printf("idle stop paused: colima list failed: %v", err)
+	case err == nil && was:
+		s.opt.Logger.Printf("idle stop resumed: colima list works again")
+	}
+}
+
 // idleDue says whether to stop the profile now, or to warn that it will be.
 func idleDue(st IdleSettings, ip *idleProfile, name string, now time.Time) (stop, warn bool) {
 	if !st.Enabled || slices.Contains(st.Keep, name) || now.Before(ip.Snooze) {
@@ -249,7 +283,16 @@ func (s *Server) idleStop(p string, minutes int) {
 		if err == nil {
 			s.idleAlert(p, "Stopped "+p+" to free memory",
 				fmt.Sprintf("Nothing used it for %s. Start it from the dashboard, or run colima start -p %s.", minutesText(minutes), p))
+			return nil
 		}
+		// Say so, and wait another full idle period rather than retrying every minute.
+		s.opt.Logger.Printf("stopping idle %s failed: %v", p, err)
+		s.idleAlert(p, "Could not stop "+p, fmt.Sprintf("colima stop failed: %v. It will try again after %s idle.", err, minutesText(minutes)))
+		s.idle.mu.Lock()
+		if ip := s.idle.profiles[p]; ip != nil {
+			ip.LastActive, ip.Reason, ip.warned = time.Now(), "an idle stop failed", false
+		}
+		s.idle.mu.Unlock()
 		return err
 	})
 }
@@ -330,6 +373,7 @@ func (s *Server) idleDocker(ctx context.Context, p string, ip *idleProfile, now 
 		reason = fmt.Sprintf("its containers' network traffic (%d KB in a minute)", netBytes>>10)
 	}
 	ip.seeded = true
+	ip.prune(list, now)
 	return reason
 }
 
@@ -438,6 +482,37 @@ func healthcheck(ctx context.Context, dc *docker.Client, ip *idleProfile, id str
 	}
 	ip.hc[id] = test
 	return test
+}
+
+// prune forgets containers and pods that are gone, so a busy CI profile on the keep list does not
+// grow these maps for weeks. A recent die is kept so a crash loop is still recognised.
+func (ip *idleProfile) prune(list []docker.Container, now time.Time) {
+	ids, uids := map[string]bool{}, map[string]bool{}
+	for _, c := range list {
+		ids[c.ID] = true
+		if uid := c.Labels["io.kubernetes.pod.uid"]; uid != "" {
+			uids[uid] = true
+		}
+	}
+	for id, t := range ip.died {
+		if !ids[id] && now.Sub(t) > crashWindow {
+			delete(ip.died, id)
+		}
+	}
+	for id := range ip.hc {
+		if !ids[id] {
+			delete(ip.hc, id)
+		}
+	}
+	// Pods only past a size: a pod created after the list was read is not in it yet, and
+	// forgetting it would count its next container restart as a deploy.
+	if len(ip.pods) > 2000 {
+		for uid := range ip.pods {
+			if !uids[uid] {
+				delete(ip.pods, uid)
+			}
+		}
+	}
 }
 
 // connectedUse names a container whose published port a program on the Mac is connected to.
@@ -751,7 +826,7 @@ func dockerContext() string {
 // ---------- API ----------
 
 type idleView struct {
-	idleProfile
+	idleState
 	IdleSeconds int64 `json:"idleSeconds"`
 	StopsIn     int64 `json:"stopsInSeconds"` // -1: never
 	Keep        bool  `json:"keep"`
@@ -764,7 +839,7 @@ func (s *Server) apiIdle(w http.ResponseWriter, r *http.Request) {
 	out := map[string]idleView{}
 	s.idle.mu.Lock()
 	for name, ip := range s.idle.profiles {
-		v := idleView{idleProfile: *ip, Keep: slices.Contains(st.Keep, name), StopsIn: -1}
+		v := idleView{idleState: ip.idleState, Keep: slices.Contains(st.Keep, name), StopsIn: -1}
 		since := ip.LastActive
 		if ip.Snooze.After(since) {
 			since = ip.Snooze
@@ -793,7 +868,7 @@ func (s *Server) apiIdleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	req = req.clean()
 	b, _ := json.MarshalIndent(req, "", "  ")
-	if err := os.WriteFile(p, append(b, '\n'), 0o600); err != nil {
+	if err := fsutil.WriteFileAtomic(p, append(b, '\n'), 0o600); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}

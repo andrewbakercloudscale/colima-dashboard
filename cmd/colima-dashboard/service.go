@@ -85,6 +85,8 @@ func writePlist(port int) (string, string, error) {
 		<string>` + strconv.Itoa(port) + `</string>
 	</array>
 	<key>RunAtLoad</key><true/>
+	<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+	<key>ThrottleInterval</key><integer>30</integer>
 	<key>ProcessType</key><string>Background</string>
 	<key>StandardOutPath</key><string>` + xmlEscape(logPath) + `</string>
 	<key>StandardErrorPath</key><string>` + xmlEscape(logPath) + `</string>

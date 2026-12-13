@@ -67,7 +67,7 @@ func TestIdleClassify(t *testing.T) {
 func TestIdleDue(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	st := IdleSettings{Enabled: true, Minutes: 60}
-	ip := &idleProfile{LastActive: now.Add(-56 * time.Minute)}
+	ip := &idleProfile{idleState: idleState{LastActive: now.Add(-56 * time.Minute)}}
 	if stop, warn := idleDue(st, ip, "p", now); stop || !warn {
 		t.Fatalf("56 min: stop=%v warn=%v", stop, warn)
 	}
@@ -159,5 +159,18 @@ func TestMacConns(t *testing.T) {
 	list[0].State = "exited"
 	if connectedUse(list, got) != "" {
 		t.Fatal("stopped container counted")
+	}
+}
+
+func TestIdlePrune(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	ip := newIdleProfile()
+	ip.died["gone-old"] = now.Add(-time.Hour)
+	ip.died["gone-new"] = now.Add(-time.Minute)
+	ip.died["here"] = now.Add(-time.Hour)
+	ip.hc["gone"], ip.hc["here"] = []string{"CMD"}, []string{"CMD"}
+	ip.prune([]docker.Container{{ID: "here"}}, now)
+	if _, ok := ip.died["gone-old"]; ok || len(ip.died) != 2 || len(ip.hc) != 1 {
+		t.Fatalf("died %v hc %v", ip.died, ip.hc)
 	}
 }

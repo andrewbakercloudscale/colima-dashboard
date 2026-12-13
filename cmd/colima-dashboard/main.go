@@ -22,6 +22,7 @@ import (
 
 	"github.com/andrewbakercloudscale/colima-dashboard/internal/alerts"
 	"github.com/andrewbakercloudscale/colima-dashboard/internal/colima"
+	"github.com/andrewbakercloudscale/colima-dashboard/internal/fsutil"
 	"github.com/andrewbakercloudscale/colima-dashboard/internal/history"
 	"github.com/andrewbakercloudscale/colima-dashboard/internal/menubar"
 	"github.com/andrewbakercloudscale/colima-dashboard/internal/metrics"
@@ -226,15 +227,16 @@ func serve(port int, browser, newToken bool) error {
 		}
 	}
 
-	handler := server.New(server.Options{
+	var handler *server.Server
+	handler = server.New(server.Options{
 		Port: port, Token: token, Version: version, Updater: upd, Metrics: hub, History: rec,
 		Colima: col, ColimaHome: colimaHome(), Assets: web.Assets,
 		Snapshots: &snapshot.Store{Dir: filepath.Join(filepath.Dir(tokenPath()), "snapshots"), ColimaHome: colimaHome(),
 			Instance: colima.LimaInstance, Clone: snapshot.CloneFile},
 		Alerts: center, MenuBarAvailable: menubar.Available(), LoginItem: loginItem{port: port},
 		DataDir: appDir,
-		// The locked page's button: open the signed-in link in this user's own browser session.
-		OpenBrowser: func() error { return exec.Command("open", server.BaseURL(port)+"/?token="+token).Run() },
+		// The locked page's button: open a one-time sign-in link in this user's own browser.
+		OpenBrowser: func() error { return exec.Command("open", handler.SignInLink()).Run() },
 	})
 	srv := &http.Server{
 		Handler:           handler,
@@ -242,12 +244,20 @@ func serve(port int, browser, newToken bool) error {
 		IdleTimeout:       2 * time.Minute,
 	}
 	// The friendly name when /etc/hosts has it (install.sh adds it), else 127.0.0.1.
-	url := server.BaseURL(port) + "/?token=" + token
-	fmt.Printf("Colima Dashboard %s on %s\nOpen: %s\n", version, server.BaseURL(port), url)
+	// Under launchd stdout is a log file nothing rotates: start it afresh past 5 MB.
+	if fi, err := os.Stdout.Stat(); err == nil && fi.Mode().IsRegular() && fi.Size() > 5<<20 {
+		_ = os.Stdout.Truncate(0)
+	}
+	// The token only on a terminal: launchd keeps stdout in a log file people paste into issues.
+	shown := server.BaseURL(port) + " (signed-in link: colima-dashboard open)"
+	if fi, err := os.Stdout.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+		shown = server.BaseURL(port) + "/?token=" + token
+	}
+	fmt.Printf("Colima Dashboard %s on %s\nOpen: %s\n", version, server.BaseURL(port), shown)
 	if browser {
 		go func() {
 			time.Sleep(300 * time.Millisecond)
-			_ = exec.Command("open", url).Run()
+			_ = exec.Command("open", handler.SignInLink()).Run()
 		}()
 	}
 
@@ -329,14 +339,29 @@ func saveToken(token string) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(p, []byte(token+"\n"), 0o600)
+	_ = os.Chmod(filepath.Dir(p), 0o700) // MkdirAll leaves an existing folder as it was
+	return fsutil.WriteFileAtomic(p, []byte(token+"\n"), 0o600)
 }
 
 func openRunning(port int) error {
-	b, err := os.ReadFile(tokenPath())
-	if err != nil {
+	if _, err := os.Stat(tokenPath()); err != nil {
 		return fmt.Errorf("colima-dashboard does not seem to be running (no %s)", tokenPath())
 	}
-	url := server.BaseURL(port) + "/?token=" + strings.TrimSpace(string(b))
-	return exec.Command("open", url).Run()
+	// Ask the running dashboard to open a one-time link: the token itself must not appear in
+	// open's arguments, which every user on the Mac can see.
+	req, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+strconv.Itoa(port)+"/unlock", nil)
+	req.Host = "127.0.0.1:" + strconv.Itoa(port)
+	req.Header.Set("Origin", "http://127.0.0.1:"+strconv.Itoa(port))
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return fmt.Errorf("colima-dashboard does not seem to be running on port %d: %w", port, err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil // opened a moment ago
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("could not open the dashboard: %s", resp.Status)
+	}
+	return nil
 }

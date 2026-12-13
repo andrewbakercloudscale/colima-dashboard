@@ -6,11 +6,13 @@ package alerts
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/andrewbakercloudscale/colima-dashboard/internal/fsutil"
 )
 
 // Alert is one thing worth telling the developer about.
@@ -49,7 +51,9 @@ func (c *Center) Load() Settings {
 	defer c.mu.Unlock()
 	c.settings = Settings{Notify: true, MenuBar: true}
 	if b, err := os.ReadFile(c.Path); err == nil {
-		_ = json.Unmarshal(b, &c.settings)
+		if err := json.Unmarshal(b, &c.settings); err != nil {
+			log.Printf("alert settings %s are unreadable, using the defaults: %v", c.Path, err)
+		}
 	}
 	return c.settings
 }
@@ -67,10 +71,7 @@ func (c *Center) Save(s Settings) error {
 	c.settings = s
 	c.mu.Unlock()
 	b, _ := json.MarshalIndent(s, "", "  ")
-	if err := os.MkdirAll(filepath.Dir(c.Path), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(c.Path, append(b, '\n'), 0o600); err != nil {
+	if err := fsutil.WriteFileAtomic(c.Path, append(b, '\n'), 0o600); err != nil {
 		return err
 	}
 	if c.OnSettings != nil {

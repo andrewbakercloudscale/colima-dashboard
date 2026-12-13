@@ -119,3 +119,14 @@ func TestRedactLeavesOrdinaryTextAlone(t *testing.T) {
 		t.Fatalf("empty redactor: %q", got)
 	}
 }
+
+func TestRedactURLPasswords(t *testing.T) {
+	r := NewRedactor("", "", "")
+	got := r.Text("env:\n  HTTPS_PROXY: http://alice:s3cr3t@proxy.corp:3128\nremote https://bob:tok@github.com/x.git and http://host:8080/path")
+	if strings.Contains(got, "s3cr3t") || strings.Contains(got, "tok@") || strings.Contains(got, "alice") {
+		t.Fatalf("leaked: %s", got)
+	}
+	if !strings.Contains(got, "http://host:8080/path") {
+		t.Fatalf("plain URL changed: %s", got)
+	}
+}

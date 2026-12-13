@@ -190,6 +190,30 @@ func (c *collector) idle() bool {
 	return false
 }
 
+// pruneLocked forgets names and images of containers no retained sample mentions, so a long
+// running dashboard does not keep every container it ever saw.
+func (c *collector) pruneLocked() {
+	if len(c.names) == 0 && len(c.images) == 0 {
+		return
+	}
+	live := map[string]bool{}
+	for _, s := range c.samples {
+		for id := range s.Containers {
+			live[id] = true
+		}
+	}
+	for id := range c.names {
+		if !live[id] {
+			delete(c.names, id)
+		}
+	}
+	for id := range c.images {
+		if !live[id] {
+			delete(c.images, id)
+		}
+	}
+}
+
 func (c *collector) run() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -228,6 +252,7 @@ func (c *collector) run() {
 		for id, n := range images {
 			c.images[id] = n
 		}
+		c.pruneLocked()
 		c.mu.Unlock()
 		c.setErr(gerr)
 	}
@@ -249,7 +274,15 @@ type hostReader struct {
 const (
 	pidsEvery      = 30 * time.Second
 	footprintEvery = 10 * time.Second
+	hostCmdTimeout = 10 * time.Second // a hung ps or footprint must not stall sampling forever
 )
+
+// hostOutput runs a short host command with a timeout.
+func hostOutput(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), hostCmdTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).Output()
+}
 
 func (h *hostReader) pids() []string {
 	if h.pidList != nil && time.Since(h.pidsAt) < pidsEvery {
@@ -265,7 +298,7 @@ func (h *hostReader) findPIDs() []string {
 		pids = append(pids, strings.TrimSpace(string(b)))
 	}
 	// The VZ guest itself runs in an XPC service owned by launchd, not by Colima's process tree.
-	if out, err := exec.Command("pgrep", "-f", "com.apple.Virtualization.VirtualMachine").Output(); err == nil {
+	if out, err := hostOutput("pgrep", "-f", "com.apple.Virtualization.VirtualMachine"); err == nil {
 		pids = append(pids, strings.Fields(string(out))...)
 	}
 	return pids
@@ -276,7 +309,7 @@ func (h *hostReader) sample() *Host {
 	if len(pids) == 0 {
 		return nil
 	}
-	out, err := exec.Command("ps", "-o", "time=", "-p", strings.Join(pids, ",")).Output()
+	out, err := hostOutput("ps", "-o", "time=", "-p", strings.Join(pids, ","))
 	if err != nil {
 		h.pidList = nil // a VM process went away: look again next time
 		return nil
@@ -296,7 +329,7 @@ func (h *hostReader) sample() *Host {
 		for _, p := range pids {
 			args = append(args, "-p", p)
 		}
-		if fp, err := exec.Command("footprint", args...).Output(); err == nil {
+		if fp, err := hostOutput("footprint", args...); err == nil {
 			h.mem = sumFootprint(fp)
 		}
 		h.memAt = time.Now()
@@ -366,19 +399,9 @@ func newGuestReader(bin, profile string) *guestReader {
 
 func (g *guestReader) run(ctx context.Context) {
 	for ctx.Err() == nil {
-		cmd := exec.CommandContext(ctx, g.bin, "ssh", "-p", g.profile, "--", "sh", "-c", guestScript)
-		out, err := cmd.StdoutPipe()
-		if err == nil {
-			err = cmd.Start()
-		}
-		if err != nil {
-			g.fail(err)
-		} else {
-			g.read(out)
-			err = cmd.Wait()
-			if ctx.Err() == nil {
-				g.fail(errorf("VM metrics stream ended: %v", err))
-			}
+		err := g.session(ctx)
+		if ctx.Err() == nil {
+			g.fail(errorf("VM metrics stream ended: %v", err))
 		}
 		select {
 		case <-ctx.Done():
@@ -386,6 +409,33 @@ func (g *guestReader) run(ctx context.Context) {
 		case <-time.After(5 * time.Second):
 		}
 	}
+}
+
+// session runs one `colima ssh` stream until it ends or ctx is cancelled. colima starts
+// limactl and ssh as children, which a plain kill of colima leaves running with our stdout
+// still open: read would never return and an orphan ssh would poll /proc forever. So cancel
+// kills the whole process group, and Wait, which closes the pipe read is fed from, gives up on
+// leftover pipe holders after WaitDelay.
+func (g *guestReader) session(parent context.Context) error {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, g.bin, "ssh", "-p", g.profile, "--", "sh", "-c", guestScript)
+	colima.KillGroupOnCancel(cmd)
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	waited := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		_ = pw.Close() // read sees EOF once the command is gone, orphans or not
+		waited <- err
+	}()
+	g.read(pr)
+	cancel()       // read stopped on its own (a scanner error): end the command too
+	_ = pr.Close() // and let Wait's copier finish if it is mid write
+	return <-waited
 }
 
 func (g *guestReader) fail(err error) {
@@ -600,6 +650,18 @@ func (r *containerReader) refresh(ctx context.Context) {
 			cancel()
 			delete(r.cancels, id)
 			delete(r.latestS, id)
+		}
+	}
+	// Names and images of containers that are gone would otherwise pile up for as long as the
+	// dashboard runs.
+	for id := range r.names {
+		if !running[id] {
+			delete(r.names, id)
+		}
+	}
+	for id := range r.images {
+		if !running[id] {
+			delete(r.images, id)
 		}
 	}
 }

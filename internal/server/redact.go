@@ -45,6 +45,8 @@ var (
 	linePair = regexp.MustCompile(`(?m)^(\s*(?:-\s+)?(?:export\s+)?["']?)([A-Za-z0-9_.\-]+)(["']?[ \t]*[:=][ \t]*)(\S.*)$`)
 	// Authorization headers and bearer tokens.
 	bearer = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}`)
+	// Passwords inside URLs: HTTP_PROXY=http://user:pass@proxy:3128, git remotes, registries.
+	urlCreds = regexp.MustCompile(`\b([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s:@"']+:[^/\s@"']+@`)
 )
 
 // Text redacts free text: logs, YAML, command output.
@@ -77,6 +79,7 @@ func (r Redactor) Text(s string) string {
 		return p[1] + "=" + redacted
 	})
 	s = bearer.ReplaceAllString(s, "$1 "+redacted)
+	s = urlCreds.ReplaceAllString(s, "${1}"+redacted+"@")
 	return r.plain(s)
 }
 

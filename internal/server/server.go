@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,6 +79,7 @@ type Server struct {
 	opt        Options
 	unlockMu   sync.Mutex
 	lastUnlock time.Time
+	onceCodes  map[string]time.Time // one-time sign-in codes (SignInLink), under unlockMu
 	latestMu   sync.Mutex
 	latestTag  string    // newest colima release seen on GitHub
 	latestAt   time.Time // when latestTag was fetched; refetched after 6 hours
@@ -197,15 +199,21 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if c := r.URL.Query().Get("once"); c != "" {
+		if !s.takeOnce(c) {
+			s.serveAsset(w, r, "locked.html", http.StatusUnauthorized)
+			return
+		}
+		s.setSessionCookie(w)
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
 	if t := r.URL.Query().Get("token"); t != "" {
 		if !s.tokenOK(t) {
 			s.serveAsset(w, r, "locked.html", http.StatusUnauthorized)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{
-			Name: cookieName(s.opt.Port), Value: s.opt.Token, Path: "/",
-			HttpOnly: true, SameSite: http.SameSiteStrictMode,
-		})
+		s.setSessionCookie(w)
 		// Drop the token from the address bar and history.
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
@@ -338,6 +346,53 @@ func (e *sse) ping() error {
 	}
 	e.f.Flush()
 	return nil
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name: cookieName(s.opt.Port), Value: s.opt.Token, Path: "/",
+		HttpOnly: true, SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// onceTTL is how long a one-time sign-in link works: long enough for a browser to start.
+const onceTTL = 2 * time.Minute
+
+// SignInLink returns a sign-in address with a one-time code that works once, for onceTTL.
+// Opening it with `open` puts it in the process list, where any user on the Mac can read it;
+// the long-lived token must never be there.
+func (s *Server) SignInLink() string {
+	b := make([]byte, 24)
+	_, _ = rand.Read(b)
+	code := hex.EncodeToString(b)
+	s.unlockMu.Lock()
+	now := time.Now()
+	if s.onceCodes == nil {
+		s.onceCodes = map[string]time.Time{}
+	}
+	for c, exp := range s.onceCodes {
+		if now.After(exp) {
+			delete(s.onceCodes, c)
+		}
+	}
+	if len(s.onceCodes) < 32 {
+		s.onceCodes[code] = now.Add(onceTTL)
+	}
+	s.unlockMu.Unlock()
+	return BaseURL(s.opt.Port) + "/?once=" + code
+}
+
+// takeOnce spends a one-time code.
+func (s *Server) takeOnce(code string) bool {
+	s.unlockMu.Lock()
+	defer s.unlockMu.Unlock()
+	for c, exp := range s.onceCodes {
+		if subtle.ConstantTimeCompare([]byte(c), []byte(code)) == 1 {
+			delete(s.onceCodes, c)
+			return time.Now().Before(exp)
+		}
+	}
+	return false
 }
 
 // Started reports the time the process started, for the About line.

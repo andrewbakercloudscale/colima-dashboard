@@ -279,3 +279,32 @@ func TestIndexStyleNonce(t *testing.T) {
 		t.Fatalf("page nonce is not the CSP nonce")
 	}
 }
+
+func TestOneTimeSignInLink(t *testing.T) {
+	s := newTest(t)
+	link := s.SignInLink()
+	if strings.Contains(link, token) {
+		t.Fatal("sign-in link carries the token")
+	}
+	path := link[strings.Index(link, "/?"):]
+	w := do(s, "GET", path, nil)
+	if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Set-Cookie"), token) {
+		t.Fatalf("first use: %d %q", w.Code, w.Header().Get("Set-Cookie"))
+	}
+	if w := do(s, "GET", path, nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("second use: got %d, want 401", w.Code)
+	}
+	if w := do(s, "GET", "/?once=nope", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("made-up code: got %d", w.Code)
+	}
+	// An expired code is refused.
+	link = s.SignInLink()
+	s.unlockMu.Lock()
+	for c := range s.onceCodes {
+		s.onceCodes[c] = time.Now().Add(-time.Second)
+	}
+	s.unlockMu.Unlock()
+	if w := do(s, "GET", link[strings.Index(link, "/?"):], nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("expired code: got %d", w.Code)
+	}
+}
